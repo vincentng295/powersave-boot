@@ -5,6 +5,7 @@
  *       - mọi cụm: governor powersave, min = max = xung thấp nhất
  *       - tắt hết core, chỉ giữ 1 core yếu nhất (core đầu của cụm có xung max thấp nhất)
  *       - khoá governor/min/max của cụm còn lại bằng bind mount file stub
+ *       - hạ độ sáng màn hình xuống thấp nhất (không restore ở stage 2)
  *
  *   saveboot --second-stage   (service / late_start)
  *       - chờ sys.boot_completed = 1, chờ thêm 30 giây
@@ -45,6 +46,13 @@
 #endif
 #ifndef STATE_DIR
 #define STATE_DIR "/dev/saveboot" /* tmpfs, mất sau reboot */
+#endif
+
+#ifndef BACKLIGHT_CLASS
+#define BACKLIGHT_CLASS "/sys/class/backlight"
+#endif
+#ifndef LEDS_SYSFS
+#define LEDS_SYSFS "/sys/class/leds"
 #endif
 
 #define STUB_DIR STATE_DIR "/stub"
@@ -344,6 +352,65 @@ static void lock_policy(const struct policy *p, long min_khz, long max_khz)
     lock_file(f, GOVERNOR);
 }
 
+/* ------------------------------------------------------------ brightness */
+
+/* Hạ độ sáng về mức thấp nhất (không restore ở stage 2).
+ * Dùng 1 thay vì 0 vì nhiều panel coi 0 là tắt hẳn màn hình. */
+static void dim_screen(void)
+{
+    static const char *const dirs[] = {
+        LEDS_SYSFS "/lcd-backlight",
+        LEDS_SYSFS "/wled",
+    };
+    int done = 0;
+
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        char f[PATH_MAX];
+        long maxb;
+
+        pathf(f, sizeof f, "%s/max_brightness", dirs[i]);
+        if (read_long(f, &maxb) < 0)
+            continue;
+
+        pathf(f, sizeof f, "%s/brightness", dirs[i]);
+        chmod(f, 0644);
+        if (write_str(f, maxb >= 1 ? "1" : "0") == 0) {
+            logmsg("độ sáng %s = thấp nhất", dirs[i]);
+            done++;
+        } else {
+            logmsg("hạ độ sáng %s lỗi: %s", dirs[i], strerror(errno));
+        }
+    }
+
+    /* thư mục class/backlight chứa nhiều thiết bị con: duyệt từng cái */
+    DIR *d = opendir(BACKLIGHT_CLASS);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (e->d_name[0] == '.')
+                continue;
+            char base[PATH_MAX], f[PATH_MAX];
+            long maxb;
+            pathf(base, sizeof base, BACKLIGHT_CLASS "/%s", e->d_name);
+            pathf(f, sizeof f, "%s/max_brightness", base);
+            if (read_long(f, &maxb) < 0)
+                continue;
+            pathf(f, sizeof f, "%s/brightness", base);
+            chmod(f, 0644);
+            if (write_str(f, maxb >= 1 ? "1" : "0") == 0) {
+                logmsg("độ sáng %s = thấp nhất", base);
+                done++;
+            } else {
+                logmsg("hạ độ sáng %s lỗi: %s", base, strerror(errno));
+            }
+        }
+        closedir(d);
+    }
+
+    if (!done)
+        logmsg("không tìm thấy nút điều khiển độ sáng");
+}
+
 /* ------------------------------------------------------------ first stage */
 
 static int first_stage(void)
@@ -400,6 +467,9 @@ static int first_stage(void)
     /* 3) khoá cụm còn lại để không bị ghi đè trong lúc boot */
     if (weak >= 0)
         lock_policy(&pol[weak], pol[weak].min_khz, pol[weak].min_khz);
+
+    /* 4) hạ độ sáng màn hình xuống thấp nhất (không restore ở stage 2) */
+    dim_screen();
 
     return 0;
 }

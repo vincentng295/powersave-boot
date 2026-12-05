@@ -1,6 +1,6 @@
 id=cpu_boot_powersave
 name=CPU Boot Powersave
-version=v1.2
-versionCode=3
+version=v1.3
+versionCode=4
 author=nobody
-description=All core to powersave during boot
+description=Powersave during boot; after boot keep only 2 weak + 2 strong cores

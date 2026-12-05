@@ -9,8 +9,9 @@
  *
  *   saveboot --second-stage   (service / late_start)
  *       - chờ sys.boot_completed = 1, chờ thêm 30 giây
- *       - bật lại toàn bộ core
- *       - mọi cụm: governor powersave, max = 1/2 xung cao nhất, min = xung thấp nhất
+ *       - bật lại core rồi chỉ giữ 4 core: 2 core yếu nhất + 2 core mạnh nhất, tắt phần còn lại
+ *         (máy chỉ có 1 cụm: giữ 4 core đầu)
+ *       - cụm còn core online: governor powersave, max = 1/2 xung cao nhất, min = xung thấp nhất
  *       - khoá lại bằng bind mount file stub để không bị ghi đè
  *
  *   saveboot --unlock         gỡ toàn bộ stub (để chỉnh tay)
@@ -64,12 +65,17 @@
 #define POLICY_WAIT_MS 10000    /* chờ cpufreq của core vừa bật xuất hiện */
 #define MAX_POLICIES 32
 #define MAX_CPUS 128
+#define MAX_POLICY_CPUS 32
+#define KEEP_WEAK 2             /* số core yếu giữ lại sau boot */
+#define KEEP_STRONG 2           /* số core mạnh giữ lại sau boot */
 
 struct policy {
     char path[PATH_MAX];
     long min_khz;  /* cpuinfo_min_freq */
     long max_khz;  /* cpuinfo_max_freq */
     int first_cpu; /* cpu đầu tiên của cụm */
+    int ncpu;      /* số cpu của cụm (related_cpus) */
+    int cpus[MAX_POLICY_CPUS]; /* danh sách cpu của cụm, tăng dần */
 };
 
 static const char *g_tag = "saveboot";
@@ -178,6 +184,34 @@ static int cmp_policy(const void *a, const void *b)
     return ((const struct policy *)a)->first_cpu - ((const struct policy *)b)->first_cpu;
 }
 
+static int cmp_int(const void *a, const void *b)
+{
+    return *(const int *)a - *(const int *)b;
+}
+
+/* Đọc danh sách cpu dạng "0 1 2 3", "0-3" hoặc "0-1,4-5"; trả về số cpu, đã sắp tăng dần */
+static int parse_cpulist(const char *s, int *out, int cap)
+{
+    int n = 0;
+    while (*s) {
+        if (!isdigit((unsigned char)*s)) {
+            s++;
+            continue;
+        }
+        char *end;
+        long a = strtol(s, &end, 10), b = a;
+        s = end;
+        if (*s == '-' && isdigit((unsigned char)s[1])) {
+            b = strtol(s + 1, &end, 10);
+            s = end;
+        }
+        for (long c = a; c <= b && n < cap; c++)
+            out[n++] = (int)c;
+    }
+    qsort(out, (size_t)n, sizeof out[0], cmp_int);
+    return n;
+}
+
 /* Trả 1 nếu đọc đủ thông tin; hint = số cpu/policy suy ra từ tên thư mục */
 static int fill_policy(struct policy *p, int hint, int dedupe)
 {
@@ -191,12 +225,18 @@ static int fill_policy(struct policy *p, int hint, int dedupe)
         return 0;
 
     p->first_cpu = hint;
+    p->ncpu = 0;
     pathf(f, sizeof f, "%s/related_cpus", p->path);
     if (read_str(f, rel, sizeof rel) == 0 && isdigit((unsigned char)rel[0])) {
+        p->ncpu = parse_cpulist(rel, p->cpus, MAX_POLICY_CPUS);
         int first = atoi(rel);
         if (dedupe && first != hint)
             return 0; /* cpu này thuộc policy của cpu khác, đã được tính */
         p->first_cpu = first;
+    }
+    if (p->ncpu == 0) {
+        p->cpus[0] = p->first_cpu;
+        p->ncpu = 1;
     }
     return 1;
 }
@@ -509,10 +549,50 @@ static int cpus_have_cpufreq(const int *cpus, int n)
     return 1;
 }
 
+/* Chọn core giữ lại: `weak` core từ cụm xung max thấp nhất đi lên, rồi `strong` core
+ * từ cụm xung max cao nhất đi xuống (không trùng nhau). keep[cpu] = 1 nếu giữ. */
+static int pick_cores(const struct policy *pol, int np, char *keep, int weak, int strong)
+{
+    int order[MAX_POLICIES], chosen = 0;
+
+    for (int i = 0; i < np; i++)
+        order[i] = i;
+    /* sắp theo xung max tăng dần (hoà: cpu số nhỏ trước) - insertion sort, np nhỏ */
+    for (int i = 1; i < np; i++) {
+        int v = order[i], k = i;
+        while (k > 0 && pol[order[k - 1]].max_khz > pol[v].max_khz) {
+            order[k] = order[k - 1];
+            k--;
+        }
+        order[k] = v;
+    }
+
+    for (int i = 0; i < np && weak > 0; i++) {
+        const struct policy *p = &pol[order[i]];
+        for (int c = 0; c < p->ncpu && weak > 0; c++) {
+            if (p->cpus[c] < MAX_CPUS && !keep[p->cpus[c]]) {
+                keep[p->cpus[c]] = 1;
+                weak--, chosen++;
+            }
+        }
+    }
+    for (int i = np - 1; i >= 0 && strong > 0; i--) {
+        const struct policy *p = &pol[order[i]];
+        for (int c = 0; c < p->ncpu && strong > 0; c++) {
+            if (p->cpus[c] < MAX_CPUS && !keep[p->cpus[c]]) {
+                keep[p->cpus[c]] = 1;
+                strong--, chosen++;
+            }
+        }
+    }
+    return chosen;
+}
+
 static int second_stage(int delay)
 {
     struct policy pol[MAX_POLICIES];
     int cpus[MAX_CPUS];
+    char keep[MAX_CPUS];
 
     g_tag = "second-stage";
     ensure_dirs();
@@ -534,7 +614,7 @@ static int second_stage(int delay)
     for (int i = 0; i < np; i++)
         unlock_policy(&pol[i]);
 
-    /* 3) bật lại toàn bộ core */
+    /* 3) bật lại toàn bộ core để đọc được đủ các cụm */
     int nc = list_cpus(cpus, MAX_CPUS);
     int on = 0;
     for (int i = 0; i < nc; i++) {
@@ -550,9 +630,38 @@ static int second_stage(int delay)
     for (int t = 0; t < POLICY_WAIT_MS && !cpus_have_cpufreq(cpus, nc); t += 500)
         msleep(500);
 
-    /* 5) áp cấu hình cuối + khoá bằng stub */
     np = load_policies(pol, MAX_POLICIES);
+
+    /* 5) chỉ giữ KEEP_WEAK core yếu + KEEP_STRONG core mạnh, tắt phần còn lại */
+    memset(keep, 0, sizeof keep);
+    if (np > 0) {
+        int chosen = pick_cores(pol, np, keep, KEEP_WEAK, KEEP_STRONG);
+        logmsg("giữ lại %d core", chosen);
+    } else {
+        logmsg("không thấy cpufreq policy, giữ nguyên toàn bộ core");
+        memset(keep, 1, sizeof keep);
+    }
+
+    int off = 0;
+    for (int i = 0; i < nc; i++) {
+        if (cpus[i] >= MAX_CPUS || keep[cpus[i]])
+            continue;
+        int r = set_online(cpus[i], 0);
+        if (r == 0)
+            off++;
+        else if (r < 0)
+            logmsg("tắt cpu%d lỗi: %s", cpus[i], strerror(errno));
+    }
+    logmsg("đã tắt %d core", off);
+
+    /* 6) áp cấu hình cuối + khoá bằng stub, chỉ cho cụm còn core online */
     for (int i = 0; i < np; i++) {
+        int alive = 0;
+        for (int c = 0; c < pol[i].ncpu; c++)
+            if (pol[i].cpus[c] < MAX_CPUS && keep[pol[i].cpus[c]])
+                alive = 1;
+        if (!alive)
+            continue;
         long target = half_target(&pol[i]);
         logmsg("%s: min=%ld max=%ld (cao nhất %ld)", pol[i].path, pol[i].min_khz, target, pol[i].max_khz);
         lock_policy(&pol[i], pol[i].min_khz, target);
@@ -580,7 +689,7 @@ static void usage(const char *argv0)
     fprintf(stderr,
             "Cách dùng: %s <lệnh> [tuỳ chọn]\n"
             "  --first-stage        tắt hết core trừ 1 core yếu nhất, powersave + xung thấp nhất, khoá stub\n"
-            "  --second-stage       chờ boot xong, bật lại core, powersave + max = 1/2 xung cao nhất, khoá stub\n"
+            "  --second-stage       chờ boot xong, chỉ giữ 2 core yếu + 2 core mạnh, powersave + max = 1/2 xung cao nhất, khoá stub\n"
             "  --unlock             gỡ toàn bộ stub\n"
             "  --delay <giây>       thời gian chờ sau boot_completed cho --second-stage (mặc định %d)\n"
             "  -h, --help           trợ giúp\n",
